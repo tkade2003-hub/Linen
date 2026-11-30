@@ -1,0 +1,16 @@
+-- laundry_service.sql
+-- Standalone laundry service, added 2026-11-30.
+-- The live price_booking() trigger and create_web_booking() function
+-- were rewritten from their live definitions with these changes:
+--   services: a 'laundry' row (1500, 60 minutes) so the foreign key
+--     accepts laundry bookings.
+--   price_booking(): 'laundry' is an allowed service; its base is
+--     1500 times the load count from laundry_loads (clamped 1 to 10),
+--     the frequency discount applies to that base as with cleanings,
+--     duration is 60 minutes, and a 'laundry_rush' add on adds 1000.
+--   create_web_booking(): 'laundry' is an allowed service,
+--     'laundry_rush' is an allowed add on, and a p_laundry_loads
+--     parameter feeds bookings.laundry_loads.
+-- Proven live the same day: 3 loads with rush priced 5500 total and
+-- 3300 pro pay; weekly 2 loads priced 2550 after the 15 percent
+-- discount. Test rows deleted.
