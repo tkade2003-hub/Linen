@@ -186,12 +186,123 @@ export async function syncAccountRow(sb: any, profileId: string, acct: any) {
     .select()
     .single();
   if (error) throw new Error(error.message);
-  // The public specialists list reads payout_ready off the specialists row
-  // itself, because payout rows are private to each pro. Keep it in step
-  // here, at the one place payout state is written.
+  await refreshSpecialistReady(sb, profileId);
+  return data;
+}
+
+/// The public specialists list reads payout_ready off the specialists row
+/// itself, because payout rows are private to each pro. A cleaner is
+/// ready only when every Stripe run gate is green: Connect onboarding
+/// complete, payouts enabled, and Stripe Identity verified. This is the
+/// one place that flag is computed, called from every state writer.
+export async function refreshSpecialistReady(sb: any, profileId: string) {
+  const { data: row } = await sb
+    .from("specialist_payouts")
+    .select("onboarding_status, payouts_enabled, identity_status")
+    .eq("profile_id", profileId)
+    .maybeSingle();
+  const ready = !!row &&
+    row.onboarding_status === "complete" &&
+    row.payouts_enabled === true &&
+    row.identity_status === "verified";
   await sb
     .from("specialists")
-    .update({ payout_ready: patch.onboarding_status === "complete" && patch.payouts_enabled })
+    .update({ payout_ready: ready })
     .eq("profile_id", profileId);
+  return ready;
+}
+
+/// Returns the cleaner's payout row, creating the bare row on first use
+/// so the identity step can run before a Connect account exists.
+export async function ensurePayoutRow(sb: any, profileId: string) {
+  const { data: row } = await sb
+    .from("specialist_payouts")
+    .select("*")
+    .eq("profile_id", profileId)
+    .maybeSingle();
+  if (row) return row;
+  const ins = await sb
+    .from("specialist_payouts")
+    .insert({ profile_id: profileId })
+    .select()
+    .single();
+  if (ins.error) throw new Error(ins.error.message);
+  return ins.data;
+}
+
+/// Maps a Stripe Identity VerificationSession status onto the stored
+/// identity_status values. requires_input with an error means the check
+/// failed and the cleaner retries; without an error it means the flow
+/// was left part way and can resume.
+export function identityStatusForSession(session: any): string {
+  switch (session?.status) {
+    case "verified": return "verified";
+    case "canceled": return "canceled";
+    case "processing": return "in_progress";
+    case "requires_input": return session?.last_error ? "failed" : "in_progress";
+    default: return "in_progress";
+  }
+}
+
+/// Writes a VerificationSession's state onto the payout row and keeps
+/// the public ready flag in step. Returns the updated row.
+export async function syncIdentityRow(sb: any, profileId: string, session: any) {
+  const status = identityStatusForSession(session);
+  const patch: Record<string, unknown> = {
+    identity_session_id: session.id,
+    identity_status: status,
+    identity_last_error: session?.last_error?.code ?? null,
+    updated_at: new Date().toISOString(),
+  };
+  if (status === "verified") {
+    const { data: current } = await sb
+      .from("specialist_payouts")
+      .select("identity_verified_at")
+      .eq("profile_id", profileId)
+      .maybeSingle();
+    if (!current?.identity_verified_at) {
+      patch.identity_verified_at = new Date().toISOString();
+    }
+  }
+  const { data, error } = await sb
+    .from("specialist_payouts")
+    .update(patch)
+    .eq("profile_id", profileId)
+    .select()
+    .single();
+  if (error) throw new Error(error.message);
+  await refreshSpecialistReady(sb, profileId);
   return data;
+}
+
+/// Creates a Stripe Identity VerificationSession for the hosted flow:
+/// a government photo ID plus a matching selfie, checked by Stripe.
+/// Linen never receives or stores the documents themselves.
+export async function createIdentitySession(profileId: string) {
+  const done = "https://tkade2003-hub.github.io/linen-landing/payout-done.html";
+  const session = await stripe("/identity/verification_sessions", "POST", {
+    type: "document",
+    metadata: { profile_id: profileId },
+    options: {
+      document: {
+        allowed_types: ["driving_license", "passport", "id_card"],
+        require_id_number: true,
+        require_live_capture: true,
+        require_matching_selfie: true,
+      },
+    },
+    return_url: done,
+  });
+  if (!session.ok || !session.data?.id) {
+    throw new Error(session.data?.error?.message ?? "Could not create the identity session");
+  }
+  return session.data;
+}
+
+export async function fetchIdentitySession(sessionId: string) {
+  const session = await stripe(`/identity/verification_sessions/${sessionId}`, "GET");
+  if (!session.ok) {
+    throw new Error(session.data?.error?.message ?? "Could not read the identity session");
+  }
+  return session.data;
 }

@@ -1,7 +1,7 @@
 // Stripe webhook for the Linen platform account. Deploy with verify_jwt
 // OFF and set STRIPE_WEBHOOK_SECRET. Keeps specialist_payouts in step with
 // Stripe through account.updated, and confirms transfers.
-import { json, serviceClient, statusForAccount } from "../_shared/connect.ts";
+import { json, serviceClient, statusForAccount, syncIdentityRow } from "../_shared/connect.ts";
 
 async function hmacHex(secret: string, message: string): Promise<string> {
   const key = await crypto.subtle.importKey(
@@ -54,6 +54,21 @@ Deno.serve(async (req) => {
         updated_at: new Date().toISOString(),
       })
       .eq("stripe_account_id", acct.id);
+  }
+
+  if (typeof event.type === "string" && event.type.startsWith("identity.verification_session.")) {
+    const session = event.data.object;
+    const profileId = session?.metadata?.profile_id;
+    if (profileId) {
+      await syncIdentityRow(sb, profileId, session);
+    } else if (session?.id) {
+      const { data: row } = await sb
+        .from("specialist_payouts")
+        .select("profile_id")
+        .eq("identity_session_id", session.id)
+        .maybeSingle();
+      if (row?.profile_id) await syncIdentityRow(sb, row.profile_id, session);
+    }
   }
 
   if (event.type === "transfer.created") {
